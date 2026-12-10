@@ -17,7 +17,7 @@ jobs:
     environment: {name: github-pages, url: "${{ steps.dep.outputs.page_url }}"}
     steps:
       - name: Build the site
-        env: {GH_TOKEN: "${{ secrets.MEDIA_BRIDGE_TOKEN }}"}
+        env: {GH_TOKEN: "${{ secrets.MEDIA_SOURCE_DOWNLOAD_TOKEN }}"}
         run: |
           mkdir -p site/media; echo "E2MARS public media host" > site/index.txt; : > site/.nojekyll
           if [ "${{ inputs.clear }}" != "true" ]; then
@@ -25,7 +25,7 @@ jobs:
               # no credential needed for the self test: a tiny text file proves Pages deployment works
               echo "ok" > site/media/health.txt
             else
-              [ -n "$GH_TOKEN" ] || { echo "::error::MEDIA_BRIDGE_TOKEN is not set: cannot read the private release"; exit 1; }
+              [ -n "$GH_TOKEN" ] || { echo "::error::MEDIA_SOURCE_DOWNLOAD_TOKEN is not set in e2mars-public-media (fine-grained token for e2mars-marketing-ops only, Contents read)"; exit 1; }
               gh release download "${{ inputs.tag }}" --repo "${{ inputs.source_repo }}" --dir /tmp/in --pattern "${{ inputs.file }}"
               got=$(sha256sum /tmp/in/* | cut -d' ' -f1); echo "expected=${{ inputs.sha256 }} got=$got"; [ "$got" = "${{ inputs.sha256 }}" ]
               cp /tmp/in/* "site/media/${{ inputs.sha256 }}.mp4"
