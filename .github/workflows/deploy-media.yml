@@ -1,0 +1,39 @@
+name: deploy-media
+# Deploys ONE approved video (or nothing) as a Pages artifact. Video files are never committed to this repository.
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo: {description: "private repository holding the approved file", required: true, default: "E2marsHQ/e2mars-marketing-ops"}
+      tag: {description: "release tag of the approved file (empty with clear=true)", required: false, default: ""}
+      file: {description: "asset file name", required: false, default: ""}
+      sha256: {description: "expected SHA-256 of the file (must match)", required: false, default: ""}
+      clear: {description: "true = deploy an empty site (removes any video)", required: true, default: "false"}
+permissions: {contents: read, pages: write, id-token: write}
+concurrency: {group: pages, cancel-in-progress: false}
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: {name: github-pages, url: "${{ steps.dep.outputs.page_url }}"}
+    steps:
+      - name: Build the site
+        env: {GH_TOKEN: "${{ secrets.MEDIA_BRIDGE_TOKEN }}"}
+        run: |
+          mkdir -p site/media; echo "E2MARS public media host" > site/index.txt; : > site/.nojekyll
+          if [ "${{ inputs.clear }}" != "true" ]; then
+            if [ -z "${{ inputs.sha256 }}" ] || [ -z "${{ inputs.tag }}" ] || [ -z "${{ inputs.file }}" ]; then
+              # no credential needed for the self test: a tiny text file proves Pages deployment works
+              echo "ok" > site/media/health.txt
+            else
+              [ -n "$GH_TOKEN" ] || { echo "::error::MEDIA_BRIDGE_TOKEN is not set: cannot read the private release"; exit 1; }
+              gh release download "${{ inputs.tag }}" --repo "${{ inputs.source_repo }}" --dir /tmp/in --pattern "${{ inputs.file }}"
+              got=$(sha256sum /tmp/in/* | cut -d' ' -f1); echo "expected=${{ inputs.sha256 }} got=$got"; [ "$got" = "${{ inputs.sha256 }}" ]
+              cp /tmp/in/* "site/media/${{ inputs.sha256 }}.mp4"
+            fi
+          fi
+          find site -type f | sed 's/^/deploying: /'
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with: {path: site}
+      - id: dep
+        uses: actions/deploy-pages@v4
