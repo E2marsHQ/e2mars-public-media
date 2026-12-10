@@ -56,6 +56,9 @@ jobs:
       - if: steps.build.outputs.skip != 'true'
         uses: actions/upload-pages-artifact@v3
         with: {path: site}
+      - name: Let the artifact listing settle (deploy-pages can look before the upload is listed)
+        if: steps.build.outputs.skip != 'true'
+        run: sleep 12
       - if: steps.build.outputs.skip != 'true'
         id: dep
         uses: actions/deploy-pages@v4
