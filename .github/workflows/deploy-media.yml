@@ -1,5 +1,9 @@
 name: deploy-media
+run-name: "deploy-media ${{ inputs.clear == 'true' && 'clear' || 'deploy' }} lease=${{ inputs.lease }}"
 # Deploys ONE approved video (or nothing) as a Pages artifact. Video files are never committed to this repository.
+# LEASE: the live site carries lease.txt ("<lease> <expiry epoch>"). A deploy is refused while another unexpired lease is live,
+# and a clear that names a lease is a no-op unless that lease is the live one, so one run can never remove another run's active media.
+# All runs share concurrency group "pages", so the lease check and the deployment are not interleaved.
 on:
   workflow_dispatch:
     inputs:
@@ -8,6 +12,8 @@ on:
       file: {description: "asset file name", required: false, default: ""}
       sha256: {description: "expected SHA-256 of the file (must match)", required: false, default: ""}
       clear: {description: "true = deploy an empty site (removes any video)", required: true, default: "false"}
+      lease: {description: "caller's lease id (random, one per publish attempt)", required: false, default: ""}
+      ttl_min: {description: "lease lifetime in minutes", required: false, default: "45"}
 permissions: {contents: read, pages: write, id-token: write}
 concurrency: {group: pages, cancel-in-progress: false}
 jobs:
@@ -17,23 +23,39 @@ jobs:
     environment: {name: github-pages, url: "${{ steps.dep.outputs.page_url }}"}
     steps:
       - name: Build the site
+        id: build
         env: {GH_TOKEN: "${{ secrets.MEDIA_SOURCE_DOWNLOAD_TOKEN }}"}
         run: |
           mkdir -p site/media; echo "E2MARS public media host" > site/index.txt; : > site/.nojekyll
-          if [ "${{ inputs.clear }}" != "true" ]; then
+          live=$(curl -fsS -H 'Cache-Control: no-cache' "https://e2marshq.github.io/e2mars-public-media/lease.txt?t=$(date +%s%N)" 2>/dev/null || true)
+          live_id=$(echo "$live" | awk '{print $1}'); live_exp=$(echo "$live" | awk '{print $2}'); now=$(date +%s)
+          active=false; [ -n "$live_id" ] && [ -n "$live_exp" ] && [ "$live_exp" -gt "$now" ] && active=true
+          echo "live lease: id=${live_id:-none} expires=${live_exp:-none} active=$active; mine=${{ inputs.lease }}"
+          if [ "${{ inputs.clear }}" = "true" ]; then
+            if [ -n "${{ inputs.lease }}" ] && [ "$active" = "true" ] && [ "$live_id" != "${{ inputs.lease }}" ]; then
+              echo "::notice::clear skipped: the live media belongs to another lease, not touching it"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+          else
+            if [ "$active" = "true" ] && [ "$live_id" != "${{ inputs.lease }}" ]; then echo "::error::HOST BUSY: another run holds an unexpired lease"; exit 1; fi
             if [ -z "${{ inputs.sha256 }}" ] || [ -z "${{ inputs.tag }}" ] || [ -z "${{ inputs.file }}" ]; then
               # no credential needed for the self test: a tiny text file proves Pages deployment works
               echo "ok" > site/media/health.txt
             else
+              [ -n "${{ inputs.lease }}" ] || { echo "::error::a lease id is required to serve a video"; exit 1; }
               [ -n "$GH_TOKEN" ] || { echo "::error::MEDIA_SOURCE_DOWNLOAD_TOKEN is not set in e2mars-public-media (fine-grained token for e2mars-marketing-ops only, Contents read)"; exit 1; }
               gh release download "${{ inputs.tag }}" --repo "${{ inputs.source_repo }}" --dir /tmp/in --pattern "${{ inputs.file }}"
               got=$(sha256sum /tmp/in/* | cut -d' ' -f1); echo "expected=${{ inputs.sha256 }} got=$got"; [ "$got" = "${{ inputs.sha256 }}" ]
               cp /tmp/in/* "site/media/${{ inputs.sha256 }}.mp4"
+              echo "${{ inputs.lease }} $(( now + ${{ inputs.ttl_min }} * 60 ))" > site/lease.txt
             fi
           fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
           find site -type f | sed 's/^/deploying: /'
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - if: steps.build.outputs.skip != 'true'
+        uses: actions/configure-pages@v5
+      - if: steps.build.outputs.skip != 'true'
+        uses: actions/upload-pages-artifact@v3
         with: {path: site}
-      - id: dep
+      - if: steps.build.outputs.skip != 'true'
+        id: dep
         uses: actions/deploy-pages@v4
