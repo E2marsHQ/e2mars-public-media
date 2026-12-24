@@ -1,6 +1,8 @@
 name: deploy-media
 run-name: "deploy-media ${{ inputs.clear == 'true' && 'clear' || 'deploy' }} lease=${{ inputs.lease }}"
-# Deploys ONE approved video (or nothing) as a Pages artifact. Video files are never committed to this repository.
+# Deploys ONE approved video, ONE approved image bundle (1-10 JPEG/PNG for one post or carousel), or nothing, as a Pages artifact.
+# Media files are never committed to this repository. Images are checked by magic bytes and size (8 MB each, Instagram's limit) and
+# served at media/<sha256>.<jpg|png>; nothing else (no HTML, no scripts, no customer or internal files) is ever served.
 # LEASE: the live site carries lease.txt ("<lease> <expiry epoch>"). A deploy is refused while another unexpired lease is live,
 # and a clear that names a lease is a no-op unless that lease is the live one, so one run can never remove another run's active media.
 # All runs share concurrency group "pages", so the lease check and the deployment are not interleaved.
@@ -14,6 +16,7 @@ on:
       clear: {description: "true = deploy an empty site (removes any video)", required: true, default: "false"}
       lease: {description: "caller's lease id (random, one per publish attempt)", required: false, default: ""}
       ttl_min: {description: "lease lifetime in minutes", required: false, default: "45"}
+      kind: {description: "video (one file) or images (file and sha256 are comma-separated lists, 1-10 items)", required: false, default: "video"}
 permissions: {contents: read, pages: write, id-token: write}
 concurrency: {group: pages, cancel-in-progress: false}
 jobs:
@@ -24,7 +27,7 @@ jobs:
     steps:
       - name: Build the site
         id: build
-        env: {GH_TOKEN: "${{ secrets.MEDIA_SOURCE_DOWNLOAD_TOKEN }}"}
+        env: {GH_TOKEN: "${{ secrets.MEDIA_SOURCE_DOWNLOAD_TOKEN }}", KIND: "${{ inputs.kind }}", FILES: "${{ inputs.file }}", SHAS: "${{ inputs.sha256 }}", TAG: "${{ inputs.tag }}", SRC: "${{ inputs.source_repo }}"}
         run: |
           mkdir -p site/media; echo "E2MARS public media host" > site/index.txt; : > site/.nojekyll
           live=$(curl -fsS -H 'Cache-Control: no-cache' "https://e2marshq.github.io/e2mars-public-media/lease.txt?t=$(date +%s%N)" 2>/dev/null || true)
@@ -43,6 +46,24 @@ jobs:
             else
               [ -n "${{ inputs.lease }}" ] || { echo "::error::a lease id is required to serve a video"; exit 1; }
               [ -n "$GH_TOKEN" ] || { echo "::error::MEDIA_SOURCE_DOWNLOAD_TOKEN is not set in e2mars-public-media (fine-grained token for e2mars-marketing-ops only, Contents read)"; exit 1; }
+              if [ "$KIND" = "images" ]; then
+                [ "$SRC" = "E2marsHQ/e2mars-marketing-ops" ] || { echo "::error::images come only from e2mars-marketing-ops"; exit 1; }
+                echo "$TAG" | grep -Eq '^stills-[A-Za-z0-9._-]+$' || { echo "::error::image tag must be a stills-* release"; exit 1; }
+                IFS=',' read -ra F <<< "$FILES"; IFS=',' read -ra S <<< "$SHAS"
+                { [ ${#F[@]} -ge 1 ] && [ ${#F[@]} -le 10 ] && [ ${#F[@]} -eq ${#S[@]} ]; } || { echo "::error::1-10 files with one sha256 each"; exit 1; }
+                for i in "${!F[@]}"; do
+                  f="${F[$i]}"; h="${S[$i]}"
+                  echo "$f" | grep -Eq '^[A-Za-z0-9._-]+\.(jpg|png)$' || { echo "::error::unsafe file name"; exit 1; }
+                  echo "$h" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::bad sha256"; exit 1; }
+                  t=$(mktemp -d) && gh release download "$TAG" --repo "$SRC" --dir "$t" --pattern "$f"
+                  got=$(sha256sum "$t/$f" | cut -d' ' -f1); [ "$got" = "$h" ] || { echo "::error::sha256 mismatch for $f"; exit 1; }
+                  size=$(stat -c %s "$t/$f"); [ "$size" -le 8388608 ] || { echo "::error::$f is over 8 MB"; exit 1; }
+                  case "$(file -b --mime-type "$t/$f")" in image/jpeg) ext=jpg;; image/png) ext=png;; *) echo "::error::$f is not a JPEG or PNG"; exit 1;; esac
+                  cp "$t/$f" "site/media/$h.$ext"
+                done
+                echo "${{ inputs.lease }} $(( now + ${{ inputs.ttl_min }} * 60 ))" > site/lease.txt
+                echo "skip=false" >> "$GITHUB_OUTPUT"; find site -type f | sed 's/^/deploying: /'; exit 0
+              fi
               gh release download "${{ inputs.tag }}" --repo "${{ inputs.source_repo }}" --dir /tmp/in --pattern "${{ inputs.file }}"
               got=$(sha256sum /tmp/in/* | cut -d' ' -f1); echo "expected=${{ inputs.sha256 }} got=$got"; [ "$got" = "${{ inputs.sha256 }}" ]
               cp /tmp/in/* "site/media/${{ inputs.sha256 }}.mp4"
